@@ -1,0 +1,102 @@
+name: Graphwake OpenAPI Breaking Change Alerts
+description: Check every pull request for breaking OpenAPI changes and alert only the teams that call the changed endpoints.
+author: Graphwake
+branding:
+  icon: bell
+  color: blue
+
+inputs:
+  spec:
+    description: Path or URL to the OpenAPI 3.x or Swagger 2.0 spec (YAML or JSON; Swagger 2.0 is converted to OpenAPI 3.0 when it arrives), e.g. a file path or http://localhost:5000/swagger/v1/swagger.json.
+    required: true
+  key:
+    description: The service's ingest key (dsk_...). Pass it from a secret, e.g. secrets.GRAPHWAKE_KEY.
+    required: true
+  url:
+    description: Graphwake API URL. Leave empty for the default.
+    required: false
+    default: ""
+  live-branch:
+    description: Branches whose builds publish the live spec (comma-separated, globs allowed, e.g. "main,release/*"). Default is the repository's default branch.
+    required: false
+    default: ""
+  fail-on:
+    description: Fail an open pull request build on breaking changes, "breaking" (any) or "affected" (only when a subscribed team is affected). The label graphwake-accept-breaking on the pull request lets it pass. Empty (the default) never fails.
+    required: false
+    default: ""
+  comment:
+    description: Comment on the pull request with the breaking changes and the affected teams ("true" or "false"). Needs pull-requests write permission.
+    required: false
+    default: "true"
+  sarif:
+    description: Write the spec findings of an open pull request build to this SARIF 2.1.0 file (e.g. graphwake.sarif) for GitHub code scanning; upload it with github/codeql-action/upload-sarif. Empty (the default) writes no file. Needs agent 0.4.0 or later.
+    required: false
+    default: ""
+  version:
+    description: Agent version to download (a release of github.com/graphwake/agent).
+    required: false
+    default: "0.5.0"
+  github-token:
+    description: Token used to find the merged pull request, check the branch tip, read the pull request labels and write the comment. The default job token is enough.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Upload spec to Graphwake
+      shell: bash
+      env:
+        GRAPHWAKE_SPEC: ${{ inputs.spec }}
+        GRAPHWAKE_KEY: ${{ inputs.key }}
+        GRAPHWAKE_URL: ${{ inputs.url }}
+        GRAPHWAKE_LIVE_BRANCH: ${{ inputs.live-branch }}
+        GRAPHWAKE_FAIL_ON: ${{ inputs.fail-on }}
+        GRAPHWAKE_COMMENT: ${{ inputs.comment }}
+        GRAPHWAKE_SARIF: ${{ inputs.sarif }}
+        GRAPHWAKE_VERSION: ${{ inputs.version }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        # Every problem is a warning and the step exits 0. Only the agent's exit 1 (a failed check with fail-on set on
+        # a pull request build) fails the workflow.
+        set -u
+        warn() { echo "::warning::graphwake: $1"; exit 0; }
+        # Mask the key in the log even when it does not come from a secret.
+        if [ -n "${GRAPHWAKE_KEY}" ]; then echo "::add-mask::${GRAPHWAKE_KEY}"; fi
+
+        case "${RUNNER_OS}" in
+          Linux) os=linux; ext=tar.gz; bin=graphwake ;;
+          macOS) os=darwin; ext=tar.gz; bin=graphwake ;;
+          Windows) os=windows; ext=zip; bin=graphwake.exe ;;
+          *) warn "unsupported runner OS ${RUNNER_OS}, spec not sent" ;;
+        esac
+        case "${RUNNER_ARCH}" in
+          X64) arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) warn "unsupported runner architecture ${RUNNER_ARCH}, spec not sent" ;;
+        esac
+
+        version="${GRAPHWAKE_VERSION#v}"
+        archive="graphwake_${version}_${os}_${arch}.${ext}"
+        base="https://github.com/graphwake/agent/releases/download/v${version}"
+        dir="${RUNNER_TEMP:-/tmp}/graphwake-${version}"
+        mkdir -p "$dir" || warn "cannot create a work folder, spec not sent"
+
+        if [ ! -x "$dir/$bin" ]; then
+          curl -fsSL --retry 3 -o "$dir/$archive" "$base/$archive" || warn "could not download the agent ${version}, spec not sent"
+          curl -fsSL --retry 3 -o "$dir/checksums.txt" "$base/checksums.txt" || warn "could not download the agent checksums, spec not sent"
+          expected="$(awk -v f="$archive" '$2 == f { print $1 }' "$dir/checksums.txt")"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$dir/$archive" | awk '{ print $1 }')"
+          else
+            actual="$(shasum -a 256 "$dir/$archive" | awk '{ print $1 }')"
+          fi
+          [ -n "$expected" ] && [ "$expected" = "$actual" ] || warn "agent checksum mismatch, spec not sent"
+          if [ "$ext" = zip ]; then
+            unzip -oq "$dir/$archive" "$bin" -d "$dir" || warn "could not unpack the agent, spec not sent"
+          else
+            tar -xzf "$dir/$archive" -C "$dir" "$bin" || warn "could not unpack the agent, spec not sent"
+          fi
+        fi
+
+        set +e; "$dir/$bin" upload; s=$?; [ "$s" -eq 1 ] && exit 1; exit 0
